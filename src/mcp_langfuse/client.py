@@ -8,7 +8,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 from urllib.parse import quote
 
 import httpx
@@ -16,13 +16,21 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JSONSchemaValidationError
 from jsonschema.exceptions import best_match
 
-from . import __version__
+from . import __version__, v4
+from .openapi import load_api_spec
+from .tool_selection import build_tool_selection
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from pydantic import JsonValue
+
     from .config import Settings
     from .openapi import OperationSpec
+
+type JsonObject = dict[str, JsonValue]
+type QueryScalar = str | int | float | bool | None
+type Query = dict[str, QueryScalar | list[QueryScalar]]
 
 NO_CONTENT_STATUS_CODE = 204
 RETRYABLE_STATUS_CODES = frozenset({429, 503})
@@ -31,6 +39,19 @@ RETRY_BASE_DELAY_SECONDS = 0.5
 PATH_PARAMETER_PATTERN = re.compile(r"{([^{}]+)}")
 
 _VALIDATOR_CACHE: dict[str, Draft202012Validator] = {}
+
+
+def _query_scalar(name: str, value: JsonValue) -> QueryScalar:
+    if isinstance(value, (dict, list)):
+        message = f"Invalid query value for {name}"
+        raise LangfuseArgumentError(message)
+    return value
+
+
+def _query_value(name: str, value: JsonValue) -> QueryScalar | list[QueryScalar]:
+    if isinstance(value, list):
+        return [_query_scalar(name, item) for item in value]
+    return _query_scalar(name, value)
 
 
 class LangfuseClientError(RuntimeError):
@@ -50,7 +71,7 @@ class LangfuseAPIError(LangfuseClientError):
         message: str,
         status_code: int,
         operation: OperationSpec,
-        details: Any = None,
+        details: JsonValue = None,
     ) -> None:
         """Initialize the API error wrapper."""
         super().__init__(message)
@@ -67,7 +88,7 @@ class LangfuseTransportError(LangfuseClientError):
         *,
         message: str,
         operation: OperationSpec,
-        details: Any = None,
+        details: JsonValue = None,
     ) -> None:
         """Initialize the transport error wrapper."""
         super().__init__(message)
@@ -84,7 +105,7 @@ class LangfuseResponseDecodeError(LangfuseClientError):
         message: str,
         operation: OperationSpec,
         status_code: int,
-        details: Any = None,
+        details: JsonValue = None,
     ) -> None:
         """Initialize the response decode error wrapper."""
         super().__init__(message)
@@ -99,7 +120,7 @@ class LangfuseResponse:
 
     status_code: int
     content_type: str | None
-    data: Any
+    data: JsonValue
 
 
 class LangfuseClient:
@@ -158,7 +179,7 @@ class LangfuseClient:
         return "".join(parts) or "<root>"
 
     @staticmethod
-    def _build_request_path(operation: OperationSpec, path_values: dict[str, Any]) -> str:
+    def _build_request_path(operation: OperationSpec, path_values: JsonObject) -> str:
         path = operation.path
         for name, value in path_values.items():
             path = path.replace(f"{{{name}}}", quote(str(value), safe=""))
@@ -169,7 +190,7 @@ class LangfuseClient:
             raise LangfuseArgumentError(message)
         return path
 
-    def _extract_request_body(self, operation: OperationSpec, payload: dict[str, Any]) -> Any:
+    def _extract_request_body(self, operation: OperationSpec, payload: JsonObject) -> JsonValue:
         if operation.request_body is None:
             return None
 
@@ -188,10 +209,10 @@ class LangfuseClient:
     def _extract_request_parts(
         self,
         operation: OperationSpec,
-        payload: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any], Any]:
-        path_values: dict[str, Any] = {}
-        query_values: dict[str, Any] = {}
+        payload: JsonObject,
+    ) -> tuple[JsonObject, Query, JsonValue]:
+        path_values: JsonObject = {}
+        query_values: Query = {}
 
         for parameter in operation.parameters:
             if parameter.name not in payload:
@@ -221,7 +242,7 @@ class LangfuseClient:
                 continue
 
             if parameter.location == "query":
-                query_values[parameter.name] = value
+                query_values[parameter.name] = _query_value(parameter.name, value)
                 continue
 
             message = (
@@ -240,8 +261,8 @@ class LangfuseClient:
     def _validate_arguments(
         self,
         operation: OperationSpec,
-        arguments: dict[str, Any] | None,
-    ) -> dict[str, Any]:
+        arguments: JsonObject | None,
+    ) -> JsonObject:
         payload = copy.deepcopy(arguments or {})
         validator = _VALIDATOR_CACHE.get(operation.tool_name)
         if validator is None:
@@ -264,7 +285,7 @@ class LangfuseClient:
         return LangfuseArgumentError(message)
 
     @staticmethod
-    def _serialize_body(operation: OperationSpec, body: Any) -> bytes:
+    def _serialize_body(operation: OperationSpec, body: JsonValue) -> bytes:
         try:
             return json.dumps(body).encode("utf-8")
         except (TypeError, ValueError) as exc:
@@ -288,7 +309,7 @@ class LangfuseClient:
         self,
         operation: OperationSpec,
         path: str,
-        query_values: dict[str, Any],
+        query_values: Query,
         serialized_body: bytes | None,
     ) -> httpx.Response:
         client = await self._get_client()
@@ -328,7 +349,7 @@ class LangfuseClient:
     async def call_operation(
         self,
         operation: OperationSpec,
-        arguments: dict[str, Any] | None,
+        arguments: JsonObject | None,
     ) -> LangfuseResponse:
         """Call one normalized Langfuse operation with MCP-style arguments."""
         validated_arguments = self._validate_arguments(operation, arguments)
@@ -341,6 +362,124 @@ class LangfuseClient:
             self._serialize_body(operation, body) if operation.request_body is not None else None
         )
 
+        if self._settings.v4_reads and operation.tool_name in {
+            "langfuse_trace_get",
+            "langfuse_trace_list",
+            "langfuse_sessions_get",
+            "langfuse_sessions_list",
+            "langfuse_scores_get_many",
+            "langfuse_scores_get_by_id",
+        }:
+            return await self._v4_view(operation, path_values, query_values)
+        result = await self._request(operation, path, query_values, serialized_body)
+        if (
+            self._settings.v4_reads
+            and path == v4.OBSERVATIONS
+            and isinstance(result.data, dict)
+            and result.data.get("data") == []
+        ):
+            mapped = v4.mapped_query(query_values)
+            if mapped != query_values:
+                return await self._request(operation, path, mapped, None)
+        return result
+
+    async def _v4_view(
+        self, operation: OperationSpec, path: JsonObject, query: Query
+    ) -> LangfuseResponse:
+        selected = build_tool_selection(load_api_spec(), self._settings).enabled_by_name
+
+        async def read(route: str, params: Query) -> JsonObject:
+            tool = (
+                "langfuse_observations_get_many"
+                if route == v4.OBSERVATIONS
+                else "langfuse_scores_get_many"
+            )
+            if route == v4.SCORES and "scoreId" in path:
+                tool = operation.tool_name
+            if tool not in selected:
+                message = f"V4 lookup requires enabled tool {tool}"
+                raise LangfuseArgumentError(message)
+            result = await self._request(selected[tool], route, params, None)
+            if (
+                not isinstance(result.data, dict)
+                or not isinstance(result.data.get("data"), list)
+                or not isinstance(result.data.get("meta"), dict)
+            ):
+                raise LangfuseResponseDecodeError(
+                    message="Missing Langfuse page data or metadata",
+                    operation=operation,
+                    status_code=result.status_code,
+                )
+            return result.data
+
+        try:
+            if operation.tool_name.startswith("langfuse_scores_"):
+                data = await v4.score_view(read, path, query)
+            elif operation.tool_name.startswith("langfuse_sessions_"):
+                data = await v4.session_view(read, path, query)
+            else:
+                data = await v4.trace_view(read, path, query)
+        except v4.TraceReadError as exc:
+            raise LangfuseArgumentError(str(exc)) from exc
+        if data is None:
+            raise LangfuseAPIError(
+                message="No matching record in the available Langfuse data",
+                operation=operation,
+                status_code=httpx.codes.NOT_FOUND,
+            )
+        return LangfuseResponse(
+            status_code=httpx.codes.OK, content_type="application/json", data=data
+        )
+
+    @staticmethod
+    def _check_ingestion(operation: OperationSpec, status: int, data: JsonValue) -> None:
+        if operation.tool_name not in {
+            "langfuse_ingestion_batch",
+            "langfuse_opentelemetry_export_traces",
+        }:
+            return
+        if not isinstance(data, dict) and status != httpx.codes.MULTI_STATUS:
+            return
+        if not isinstance(data, dict) or (
+            status == httpx.codes.MULTI_STATUS
+            and not (data.get("errors") or data.get("successes") or data.get("partialSuccess"))
+        ):
+            raise LangfuseResponseDecodeError(
+                message="Missing ingestion receipts", operation=operation, status_code=status
+            )
+        partial = data.get("partialSuccess") or data.get("partial_success") or {}
+        if not isinstance(partial, dict):
+            raise LangfuseResponseDecodeError(
+                message="Malformed partial ingestion receipt",
+                operation=operation,
+                status_code=status,
+            )
+        rejected = partial.get("rejectedSpans", partial.get("rejected_spans", 0))
+        if (
+            data.get("errors")
+            or data.get("error")
+            or str(rejected) != "0"
+            or partial.get("errorMessage")
+            or partial.get("error_message")
+        ):
+            raise LangfuseAPIError(
+                message="Langfuse rejected one or more events. Check receipts before retrying.",
+                status_code=status,
+                operation=operation,
+                details={
+                    "successes": data.get("successes", []),
+                    "errors": data.get("errors", []),
+                    "partialSuccess": partial,
+                },
+            )
+
+    async def _request(
+        self,
+        operation: OperationSpec,
+        path: str,
+        query_values: Query,
+        serialized_body: bytes | None,
+    ) -> LangfuseResponse:
         response = await self._send_request(operation, path, query_values, serialized_body)
         for attempt in range(self._settings.retry_attempts):
             if not self._is_retryable(operation, response):
@@ -356,10 +495,12 @@ class LangfuseClient:
                 details=self._decode_error_details(operation, response),
             )
 
+        decoded = self._decode_response(operation, response)
+        self._check_ingestion(operation, response.status_code, decoded)
         return LangfuseResponse(
             status_code=response.status_code,
             content_type=response.headers.get("content-type"),
-            data=self._decode_response(operation, response),
+            data=decoded,
         )
 
     @staticmethod
@@ -367,7 +508,7 @@ class LangfuseClient:
         return operation.method == "GET" and response.status_code in RETRYABLE_STATUS_CODES
 
     @staticmethod
-    def _decode_error_details(operation: OperationSpec, response: httpx.Response) -> Any:
+    def _decode_error_details(operation: OperationSpec, response: httpx.Response) -> JsonValue:
         """Best-effort decode of an error response body for diagnostics.
 
         Args:
@@ -384,7 +525,7 @@ class LangfuseClient:
             return exc.details
 
     @staticmethod
-    def _decode_response(operation: OperationSpec, response: httpx.Response) -> Any:
+    def _decode_response(operation: OperationSpec, response: httpx.Response) -> JsonValue:
         """Decode a Langfuse response into JSON, text, or base64-wrapped bytes."""
         if response.status_code == NO_CONTENT_STATUS_CODE or not response.content:
             return None

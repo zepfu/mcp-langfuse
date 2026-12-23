@@ -21,7 +21,7 @@ def _parse_csv_values(raw: object) -> tuple[str, ...]:
         A deduplicated tuple of trimmed, non-empty string values.
 
     Raises:
-        ValueError: If ``raw`` is bytes/bytearray or an unsupported type.
+        TypeError: If ``raw`` is bytes/bytearray or an unsupported type.
 
     """
     if raw is None:
@@ -32,9 +32,8 @@ def _parse_csv_values(raw: object) -> tuple[str, ...]:
     elif isinstance(raw, _CSV_SEQUENCE_TYPES):
         items = [str(item) for item in raw]
     else:
-        # ValueError (not TypeError) so pydantic wraps it into a ValidationError.
         message = "CSV value must be a string or a sequence of strings"
-        raise ValueError(message)  # noqa: TRY004
+        raise TypeError(message)
 
     normalized = [item.strip() for item in items if item.strip()]
     return tuple(dict.fromkeys(normalized))
@@ -75,6 +74,7 @@ class Settings(BaseSettings):
     )
     tools_enable: tuple[str, ...] = Field(default=(), alias="LANGFUSE_TOOLS_ENABLE")
     tools_disable: tuple[str, ...] = Field(default=(), alias="LANGFUSE_TOOLS_DISABLE")
+    v4_reads: bool = Field(default=False, alias="LANGFUSE_V4_READS")
     enable_write_tools: bool = Field(default=False, alias="LANGFUSE_ENABLE_WRITE_TOOLS")
     enable_destructive_tools: bool = Field(
         default=False,
@@ -94,7 +94,11 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_csv_fields(cls, raw: object) -> tuple[str, ...]:
         """Allow env vars and direct init values to use CSV strings or sequences."""
-        return _parse_csv_values(raw)
+        try:
+            return _parse_csv_values(raw)
+        except TypeError as exc:
+            # Pydantic wraps ValueError as a field validation error.
+            raise ValueError(str(exc)) from exc
 
     @field_validator("base_url")
     @classmethod

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-
 import httpx
 import pytest
 import respx
@@ -186,10 +184,10 @@ def test_main_handles_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
 
-    def raise_keyboard_interrupt(*_args: object, **_kwargs: object) -> None:
+    async def raise_keyboard_interrupt() -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(asyncio, "run", raise_keyboard_interrupt)
+    monkeypatch.setattr(server_module, "run_stdio", raise_keyboard_interrupt)
 
     # After V-5 fix, main() must convert KeyboardInterrupt to SystemExit(130).
     with pytest.raises(SystemExit) as exc_info:

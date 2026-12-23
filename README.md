@@ -42,6 +42,7 @@ set to the repository root. If your client passes `env` directly, `cwd` is optio
 | `LANGFUSE_VERIFY_SSL` | `true` | Enable or disable TLS certificate verification |
 | `LANGFUSE_RETRY_ATTEMPTS` | `2` | Retries for `GET` requests only, on HTTP 429/503. Honors an integer `Retry-After` header; otherwise uses exponential backoff capped at 10s |
 | `LANGFUSE_MAX_RESPONSE_BYTES` | `200000` | Responses whose data exceeds this byte length are replaced by `{"truncated": true, "data_bytes": N, "preview": "..."}` |
+| `LANGFUSE_V4_READS` | `false` | Read traces and sessions from v2 observations and scores from v3 |
 | `LANGFUSE_TOOL_PROFILES` | `minimal` | Comma-separated profile list used to seed the visible tool set |
 | `LANGFUSE_TOOL_FAMILIES_ENABLE` | unset | Additional Langfuse API families to expose |
 | `LANGFUSE_TOOL_FAMILIES_DISABLE` | unset | Langfuse API families to hide |
@@ -177,3 +178,34 @@ Post-commit and post-merge hooks use the shared postcommit evidence lifecycle.
 ## Tool Reference
 
 The generated MCP tool reference lives in `TOOLS.md`.
+
+## Langfuse 4 reads
+
+Set `LANGFUSE_V4_READS=true` for v2 observations and v3 scores. The
+default minimal profile already includes the observation and score reads
+needed for full trace detail. Explicitly disabled tools remain unavailable.
+Turn the setting off to restore classic reads while the server is dual.
+
+Sessions cover retained observations. Their creation time uses the first
+visible root's creation time. Time filters select observations by start time.
+The v3 score reader links trace, observation and session subjects. It uses
+named filters and restores trace properties from observations. V3 returns
+categorical labels without the configured numeric mapping.
+
+Trace lookup first checks the supplied ID, then LiteLLM's normalized OTLP ID.
+The result retains the stored trace ID, observation IDs and score links.
+Observation metadata carries the original LiteLLM identifiers. Trace lists
+page through root observations and group them by trace ID. Use `fields=core`
+for inexpensive listing and request detail by ID. With an outstanding cursor,
+`meta.hasMore` reports whether another page exists. Exact totals are included
+once the cursor is exhausted. Bound searches by session or time, particularly
+when sorting by a field other than descending timestamp.
+
+Historical trace wrappers supply trace input and output. They do not count as
+generations. Direct OTLP events flatten metadata, omit empty objects and can
+represent null values as empty strings. Trace detail reconstructs nested
+LiteLLM metadata. The observation tool returns the server's native fields.
+
+The ingestion tools remain opt-in. A partial rejection produces a tool error
+with the event receipts, including when the server returns HTTP 207. Check
+those receipts before retrying individual failed events.

@@ -52,6 +52,8 @@ async def test_call_operation_maps_query_params() -> None:
     request = route.calls.last.request
     assert request.url.params["page"] == "2"
     assert request.url.params["limit"] == "10"
+    assert isinstance(response.data, dict)
+    assert isinstance(response.data["meta"], dict)
     assert response.data["meta"]["page"] == 2
 
 
@@ -146,11 +148,9 @@ async def test_call_operation_rejects_non_json_serializable_body() -> None:
     operation = load_api_spec().by_tool_name["langfuse_projects_create"]
 
     async with LangfuseClient(make_settings()) as client:
+        malformed = {"body": {"name": "demo", "retention": 0, "metadata": {"bad": {1, 2, 3}}}}
         with pytest.raises(LangfuseArgumentError, match="JSON serializable"):
-            await client.call_operation(
-                operation,
-                {"body": {"name": "demo", "retention": 0, "metadata": {"bad": {1, 2, 3}}}},
-            )
+            await client.call_operation(operation, malformed)
 
 
 @respx.mock
@@ -169,6 +169,7 @@ async def test_call_operation_wraps_malformed_json_responses() -> None:
             await client.call_operation(operation, {})
 
     assert exc_info.value.status_code == 200
+    assert isinstance(exc_info.value.details, dict)
     assert exc_info.value.details["body_preview"] == "not-json"
 
 
@@ -220,6 +221,7 @@ async def test_binary_response_base64_wrapped() -> None:
 
     assert isinstance(response.data, dict)
     assert response.data["content_base64"] == base64.b64encode(raw_bytes).decode("ascii")
+    assert isinstance(response.data["content_type"], str)
     assert "application/octet-stream" in response.data["content_type"]
 
 
@@ -379,7 +381,7 @@ async def test_error_response_with_malformed_json_still_api_error() -> None:
 
     assert exc_info.value.status_code == 502
     # details should contain a body_preview even when JSON parsing failed
-    assert exc_info.value.details is not None
+    assert isinstance(exc_info.value.details, dict)
     assert "body_preview" in exc_info.value.details
 
 
