@@ -41,6 +41,15 @@ CHILD = {
 }
 
 
+TAG_EVENT = {
+    **CHILD,
+    "id": "tag-event",
+    "type": "EVENT",
+    "name": "aawm.trace.tags",
+    "tags": ["alpha", "patched"],
+}
+
+
 def client(**settings):
     return LangfuseClient(make_settings(LANGFUSE_BASE_URL=BASE, LANGFUSE_V4_READS=True, **settings))
 
@@ -58,7 +67,9 @@ async def test_trace_get_follows_cursors_resolves_original_id_and_links_scores()
             return httpx.Response(200, json={"data": [], "meta": {}})
         assert params["traceId"] == TRACE
         if "cursor" not in params:
-            return httpx.Response(200, json={"data": [CHILD], "meta": {"cursor": "next"}})
+            return httpx.Response(
+                200, json={"data": [CHILD, TAG_EVENT], "meta": {"cursor": "next"}}
+            )
         assert params["cursor"] == "next"
         return httpx.Response(200, json={"data": [ROOT], "meta": {}})
 
@@ -80,7 +91,8 @@ async def test_trace_get_follows_cursors_resolves_original_id_and_links_scores()
     assert result["metadata"]["repository"] == "fixture"
     assert result["latency"] == 1
     assert result["totalCost"] == 0.01
-    child, root = result["observations"]
+    assert result["tags"] == ["alpha", "patched"]
+    child, _, root = result["observations"]
     assert child["parentObservationId"] == root["id"] == result["scores"][0]["observationId"]
     assert root["totalTokens"] == 3
     assert result["sessionId"] == "correlation"
@@ -92,7 +104,9 @@ async def test_trace_list_paginates_unique_roots_and_respects_fields():
     route = respx.get(BASE + "/api/public/v2/observations").mock(
         side_effect=[
             httpx.Response(200, json={"data": [ROOT, ROOT], "meta": {"cursor": "earlier"}}),
+            httpx.Response(200, json={"data": [TAG_EVENT], "meta": {}}),
             httpx.Response(200, json={"data": [second], "meta": {}}),
+            httpx.Response(200, json={"data": [{**TAG_EVENT, "traceId": "earlier"}], "meta": {}}),
         ]
     )
     async with client() as api:
@@ -105,12 +119,13 @@ async def test_trace_list_paginates_unique_roots_and_respects_fields():
                     "fields": "core",
                     "sessionId": "correlation",
                     "name": "alpha-test",
-                    "tags": ["alpha"],
+                    "tags": ["patched"],
                 },
             )
         ).data
-    assert route.calls.last.request.url.params["sessionId"] == "correlation"
-    assert route.calls.last.request.url.params["isRootObservation"] == "true"
+    assert data["data"][0]["tags"] == ["alpha", "patched"]
+    assert route.calls[0].request.url.params["sessionId"] == "correlation"
+    assert route.calls[0].request.url.params["isRootObservation"] == "true"
     assert data["data"][0]["id"] == "earlier"
     assert data["data"][0]["observations"] == []
     assert data["meta"]["totalPages"] == 2
@@ -225,6 +240,7 @@ async def test_session_get_and_list_group_visible_trace_roots_without_a_classic_
         side_effect=[
             httpx.Response(200, json={"data": [ROOT], "meta": {"cursor": "next"}}),
             httpx.Response(200, json={"data": [other], "meta": {}}),
+            httpx.Response(200, json={"data": [TAG_EVENT], "meta": {}}),
             httpx.Response(200, json={"data": [ROOT, other], "meta": {}}),
         ]
     )
@@ -232,6 +248,8 @@ async def test_session_get_and_list_group_visible_trace_roots_without_a_classic_
         session = (await api.call_operation(op("sessions_get"), {"sessionId": "correlation"})).data
         page = (await api.call_operation(op("sessions_list"), {"environment": ["alpha"]})).data
     assert {row["id"] for row in session["traces"]} == {"another", TRACE}
+    assert session["traces"][0]["tags"] == ["alpha", "patched"]
+    assert session["traces"][1]["tags"] == ["alpha"]
     assert session["traces"][0]["input"] == {"messages": ["test"]}
     assert route.calls.last.request.url.params["environment"] == "alpha"
     assert page["meta"]["totalItems"] == 1

@@ -194,6 +194,9 @@ categorical labels without the configured numeric mapping.
 
 Trace lookup first checks the supplied ID, then LiteLLM's normalized OTLP ID.
 The result retains the stored trace ID, observation IDs and score links.
+Trace and session views include additive `aawm.trace.tags` events in the
+tag set. Root-only queries fetch these events in batches. Tag filters apply
+before pagination. The generation still provides its own I/O and usage.
 Observation metadata carries the original LiteLLM identifiers. Trace lists
 page through root observations and group them by trace ID. Use `fields=core`
 for inexpensive listing and request detail by ID. With an outstanding cursor,

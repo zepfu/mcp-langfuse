@@ -214,10 +214,34 @@ def _metrics(rows: list[Row]) -> Row:
     }
 
 
+def _merge_tag_event(trace: Row, row: Row) -> None:
+    if row.get("type") == "EVENT" and row.get("name") == "aawm.trace.tags":
+        trace["tags"] = list(dict.fromkeys([*(trace.get("tags") or []), *(row.get("tags") or [])]))
+
+
+async def _add_trace_tags(read: Read, traces: dict[str, Row]) -> None:
+    """Root-only queries omit LiteLLM's additive tag events. Fetch only these children."""
+    for batch in batched(traces, 20, strict=False):
+        filters = [
+            {"column": "traceId", "type": "stringOptions", "operator": "any of", "value": batch},
+            {"column": "type", "type": "stringOptions", "operator": "any of", "value": ["EVENT"]},
+            {"column": "name", "type": "string", "operator": "=", "value": "aawm.trace.tags"},
+        ]
+        query = {"fields": _CORE, "filter": json.dumps(filters), "limit": 100}
+        async for rows, _ in _pages(read, query):
+            for row in rows:
+                if row["traceId"] not in batch:
+                    message = "Tag event does not match the requested traces"
+                    raise TraceReadError(message)
+                _merge_tag_event(traces[row["traceId"]], row)
+
+
 def _render(rows: list[Row], scores: list[Row], groups: set[str], *, listing: bool) -> Row:
     roots = [r for r in rows if r.get("isRootObservation", not r.get("parentObservationId"))]
     root = min(roots or rows, key=lambda row: row["startTime"])
     result = _summary(root)
+    for row in rows:
+        _merge_tag_event(result, row)
     # Classic trace rollups add a synthetic t-<traceId> parent. Its I/O and
     # timestamp belong to the trace, never the observation list or latency.
     if root["type"] == "SPAN" and root["id"] == "t-" + root["traceId"]:
@@ -286,6 +310,7 @@ def _root_query(params: Row) -> Row:
         if not isinstance(filters, list):
             message = "Expected an array of trace filter conditions"
             raise TraceReadError(message)
+        filters = [f for f in filters if f["column"] not in {"tags", "traceTags"}]
         filters.append(
             {"column": "isRootObservation", "type": "boolean", "operator": "=", "value": True}
         )
@@ -299,18 +324,32 @@ def _root_query(params: Row) -> Row:
 
 def _matches(row: Row, params: Row) -> bool:
     if params.get("filter"):
-        return True
+        return all(
+            _condition(row, {**f, "column": "tags"})
+            for f in json.loads(params["filter"])
+            if f["column"] in {"tags", "traceTags"}
+        )
     return all(row.get(k) == params[k] for k in ("release", "name") if k in params) and set(
         params.get("tags") or ()
     ) <= set(row.get("tags") or ())
+
+
+def _filters_tags(params: Row) -> bool:
+    if params.get("filter"):
+        return any(f["column"] in {"tags", "traceTags"} for f in json.loads(params["filter"]))
+    return bool(params.get("tags"))
 
 
 async def _roots(read: Read, params: Row, stop: int) -> tuple[list[Row], bool]:
     query = _root_query(params)
     found: dict[str, Row] = {}
     async for rows, more in _pages(read, query):
-        for item in rows:
-            row = _summary(item)
+        summaries: dict[str, Row] = {}
+        for row in rows:
+            summaries.setdefault(row["traceId"], _summary(row))
+        if _filters_tags(params):
+            await _add_trace_tags(read, summaries)
+        for row in summaries.values():
             if row["id"] and _matches(row, params):
                 found.setdefault(row["id"], row)
         if not more or (stop and len(found) > stop):
@@ -351,6 +390,8 @@ async def _list(read: Read, params: Row, groups: set[str]) -> Row:
         for ids in batched((row["id"] for row in data), 20, strict=False):
             details.extend(await _details(read, ids, groups, listing=True))
         page["data"] = details
+    elif not _filters_tags(params):
+        await _add_trace_tags(read, {row["id"]: row for row in data})
     return page
 
 
@@ -409,6 +450,7 @@ async def session_view(read: Read, path: Row, query: Row) -> Row | None:
     if requested:
         if requested not in sessions:
             return None
+        await _add_trace_tags(read, traces)
         return {**sessions[requested], "traces": list(traces.values())}
     ordered = sorted(sessions.values(), key=lambda item: item["createdAt"], reverse=True)
     return _page(ordered, query)
@@ -441,7 +483,7 @@ def _score_query(query: Row) -> Row:
 _COMPARE = {"=": eq, "<": lt, ">": gt, ">=": ge, "<=": le, "<>": ne}
 
 
-def _score_condition(row: Row, condition: Row) -> bool:
+def _condition(row: Row, condition: Row) -> bool:
     actual = row.get(condition["column"])
     if "key" in condition:
         actual = actual.get(condition["key"]) if isinstance(actual, dict) else None
@@ -479,7 +521,7 @@ def _score_filters(query: Row) -> list[Row]:
 
 def _matches_score(row: Row, query: Row, filters: list[Row]) -> bool:
     try:
-        if not all(_score_condition(row, rule) for rule in filters):
+        if not all(_condition(row, rule) for rule in filters):
             return False
     except (KeyError, TypeError) as exc:
         message = "Invalid score filter operator or value"
